@@ -1,0 +1,88 @@
+name: Build NailMate APK
+
+# 触发源只用 main 分支：GitHub Actions 缓存跨 tag 不共享，tag 只作版本标记与 Release 名
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        run: echo "version=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
+
+      # 构建时间（北京时间），用于 APK 命名与 Release 说明
+      - name: Build timestamp
+        id: ts
+        run: echo "ts=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)" >> "$GITHUB_OUTPUT"
+
+      # Gradle 缓存：restore/save 分离，已命中则不重复 save；
+      # key 固定 v1，依赖大升级时手动 bump v1 -> v2
+      - name: Restore gradle cache
+        id: gradle_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-v1
+
+      # 源码在 Gitee 私有仓库，凭证全部走 Secrets，日志自动掩码
+      - name: Clone source from Gitee
+        run: |
+          git clone --depth 1 --branch "${{ secrets.SOURCE_BRANCH }}" \
+            "https://${{ secrets.SOURCE_USERNAME }}:${{ secrets.SOURCE_TOKEN }}@gitee.com/${{ secrets.SOURCE_REPO }}.git" source
+          echo "SOURCE_SHA=$(git -C source rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build debug APK
+        run: |
+          cd source
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Save gradle cache
+        if: steps.gradle_cache.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-v1
+
+      - name: Rename APK (version + build time)
+        run: |
+          APK=$(find source/app/build/outputs/apk/debug -name '*.apk' | head -1)
+          [ -n "$APK" ] || { echo "APK not found"; exit 1; }
+          DEST="NailMate-${{ steps.ver.outputs.version }}-${{ steps.ts.outputs.ts }}.apk"
+          cp "$APK" "$DEST"
+          echo "APK_FILE=$DEST" >> "$GITHUB_ENV"
+
+      # 发布 Release：仅 main push 触发的构建发布（手动触发只验证构建，不出 Release）
+      - name: Publish release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: v${{ steps.ver.outputs.version }}
+          body: |
+            - 版本: v${{ steps.ver.outputs.version }}
+            - 构建时间: ${{ steps.ts.outputs.ts }}（北京时间）
+            - 源码: ${{ secrets.SOURCE_REPO }} @ ${{ env.SOURCE_SHA }}
+          files: ${{ env.APK_FILE }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
